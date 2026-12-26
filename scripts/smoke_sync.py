@@ -12,13 +12,13 @@ import httpx
 base = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000").rstrip("/")
 suffix = uuid4().hex[:6]
 
-with httpx.Client(base_url=base, timeout=15, headers={"X-Last-Raise-Client":token_hex(32)}) as host, httpx.Client(base_url=base, timeout=15, headers={"X-Last-Raise-Client":token_hex(32)}) as guest:
+with httpx.Client(base_url=base, timeout=15, trust_env=False, headers={"X-Last-Raise-Client":token_hex(32)}) as host, httpx.Client(base_url=base, timeout=15, trust_env=False, headers={"X-Last-Raise-Client":token_hex(32)}) as guest:
     def req(client, method, path, headers=None, **kwargs):
         response = client.request(method, path, headers=headers, **kwargs)
         response.raise_for_status()
         return response.json()
 
-    assert req(host, "GET", "/healthz") == {"status": "ok", "version": "1.2.1"}
+    assert req(host, "GET", "/healthz") == {"status": "ok", "version": "1.2.2"}
     room = req(host, "POST", "/api/rooms", json={"name": "TestHost"+suffix, "duration": 40})
     path = "/api/rooms/" + room["code"]
     friend = req(guest, "POST", path + "/join", json={"name": "TestGuest"+suffix})

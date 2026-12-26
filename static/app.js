@@ -216,7 +216,7 @@ async function api(url, opts = {}) {
     }
 
     if (!r.ok) {
-        if (code && code === roomCode && session === token && [400,409].includes(r.status)) requestRoomSync();
+        if (code && code === roomCode && session === token && [400,409,429,503].includes(r.status)) requestRoomSync();
         if (typeof playSound === "function")
             playSound("error");
 
@@ -229,19 +229,26 @@ async function api(url, opts = {}) {
 
     // HTTP responses already contain the committed room snapshot. Use it
     // immediately instead of waiting for the next cloud WebSocket poll.
-    if (code === roomCode && session === token && d.state?.room?.code === roomCode)
-        acceptRoomState(d.state);
+    if (code === roomCode && session === token && d.state?.room?.code === roomCode) {
+        if (acceptRoomState(d.state)) noteRoomMessage();
+    } else if (code && code === roomCode && session === token && opts.method === "POST") {
+        requestRoomSync();
+    }
     return d;
 }
 
 
 let clockAnchor = null;
 
-function setCloudClock(remaining) {
+function setCloudClock(remaining, preciseMs, startMs = 0) {
+    // Anchor to a monotonic deadline, not a rounded second that is restarted
+    // on every poll. The five-second start overlay is outside the item timer.
+    const ms = preciseMs != null ? Number(preciseMs) : Number(remaining) * 1000;
+    const now = performance.now();
+    const end = now + Math.max(0, Number(ms) || 0) + Math.max(0, Number(startMs) || 0);
     clockAnchor = {
         revision: state.room.revision,
-        remaining: Math.max(0, Number(remaining) || 0),
-        receivedAt: performance.now()
+        end: clockAnchor?.revision === state.room.revision ? Math.min(clockAnchor.end, end) : end
     };
 }
 
@@ -273,13 +280,13 @@ function applyPresence(statuses) {
     if (changed) render();
 }
 
-function acceptRoomState(incoming) {
-    if (!incoming?.room || incoming.room.code !== roomCode) return;
+function acceptRoomState(incoming, repair = false) {
+    if (!incoming?.room || incoming.room.code !== roomCode) return false;
     const revision = incoming.room.revision;
     const current = state?.room?.code === roomCode ? state.room.revision : undefined;
     if (revision != null && current != null) {
-        if (revision < current) return;
-        if (revision === current) {
+        if (revision < current) return false;
+        if (revision === current && !repair) {
             applyPresence(Object.fromEntries(incoming.players.map(p => [p.id, p.presence])));
             const wasStarting = startingAuction();
             updateStartCountdown(Math.min(state.start_remaining_ms ?? incoming.start_remaining_ms, incoming.start_remaining_ms ?? 0));
@@ -289,26 +296,26 @@ function acceptRoomState(incoming) {
             else syncReactions();
             if (incoming.room.status === "live") {
                 const remaining = Math.min(state.auction_remaining ?? incoming.auction_remaining, incoming.auction_remaining ?? 0);
-                setCloudClock(remaining);
+                setCloudClock(remaining, incoming.auction_remaining_ms, incoming.start_remaining_ms);
                 paintCloudTimer(remaining);
             }
-            return;
+            return true;
         }
     }
     state = incoming;
     updateStartCountdown(incoming.start_remaining_ms);
     clockAnchor = null;
     if (revision != null && incoming.room.status === "live")
-        setCloudClock(incoming.auction_remaining);
+        setCloudClock(incoming.auction_remaining, incoming.auction_remaining_ms, incoming.start_remaining_ms);
     detectPasses();
     render();
+    return true;
 }
 
 setInterval(() => {
     if (!connected || startingAuction() || !clockAnchor || state?.room?.status !== "live" ||
         clockAnchor.revision !== state.room.revision) return;
-    const elapsed = Math.floor((performance.now() - clockAnchor.receivedAt) / 1000);
-    paintCloudTimer(Math.max(0, clockAnchor.remaining - elapsed));
+    paintCloudTimer(Math.max(0, Math.ceil((clockAnchor.end - performance.now()) / 1000)));
 }, 250);
 
 
@@ -340,7 +347,10 @@ function enterGame(code, pid, secret) {
 let heartbeatBusy = false, leavingRoom = false;
 let syncTimer = null, syncController = null, syncEpoch = 0, socketRetry = 0;
 let lastRoomMessage = 0, lastFullSync = 0, syncFailures = 0, roomTransport = null;
-let lastHeartbeat = 0;
+let lastHeartbeat = 0, lastHeartbeatAttempt = -Infinity, syncRequested = false;
+let suspendedController = null;
+let forceSnapshot = true, lastSyncLatency = null, lastServerSyncMs = null, syncNotBefore = 0;
+const SYNC_FRESH_MS = 5000, SYNC_TIMEOUT_MS = 7000, SYNC_REPAIR_MS = 45000;
 
 function setConnection(online) {
     const changed = connected !== online;
@@ -360,6 +370,7 @@ async function sendHeartbeat() {
     if (!roomCode || !token || heartbeatBusy || leavingRoom || document.hidden) return;
     const code = roomCode, session = token, epoch = syncEpoch;
     heartbeatBusy = true;
+    lastHeartbeatAttempt = performance.now();
     try {
         const {response, data} = await requestJSON(`/api/rooms/${code}/presence`, {
             method:"POST", headers:{Authorization:`Bearer ${session}`}
@@ -372,61 +383,75 @@ async function sendHeartbeat() {
         if (epoch === syncEpoch) heartbeatBusy = false;
     }
 }
-function applyRoomMessage(message) {
+function heartbeatIfDue() {
+    const now = performance.now();
+    if ((!lastHeartbeat || now - lastHeartbeat >= 8000) && now - lastHeartbeatAttempt >= 3000)
+        sendHeartbeat();
+}
+function applyRoomMessage(message, repair = false) {
     if (message.type === "state" && message.data?.room?.code === roomCode) {
-        if (state?.room?.revision != null && message.data.room.revision < state.room.revision) return;
+        if (state?.room?.revision != null && message.data.room.revision < state.room.revision) return false;
         const first = !state;
         if (first) previousPasses = new Set((message.data.items || []).flatMap(i =>
             (i.passes || []).map(p => `${message.data.room.generation}:${message.data.room.round}:${i.id}:${p.player_id}`)));
+        acceptRoomState(message.data, repair || !connected);
         noteRoomMessage();
-        acceptRoomState(message.data);
+        return true;
     } else if (message.type === "timer" && state) {
         if (message.revision !== state.room.revision) {
-            if (message.revision > state.room.revision) requestRoomSync();
-            return;
+            if (message.revision > state.room.revision) requestRoomSync(true);
+            return false;
         }
-        noteRoomMessage();
         applyPresence(message.presence);
         const wasStarting = startingAuction();
         updateStartCountdown(Math.min(state.start_remaining_ms ?? message.start_remaining_ms, message.start_remaining_ms ?? 0));
         if (wasStarting && !startingAuction()) render();
         if (state.room.status === "live" && message.remaining != null) {
             const remaining = Math.min(state.auction_remaining ?? message.remaining, message.remaining);
-            setCloudClock(remaining);
+            setCloudClock(remaining, message.remaining_ms, message.start_remaining_ms);
             paintCloudTimer(remaining);
         }
+        noteRoomMessage();
+        return true;
     } else if (message.type === "presence" && state) {
-        // A presence packet is not proof that the auction state is current.
+        // Presence is not proof that the auction state is current.
         applyPresence(message.presence);
     }
+    return false;
 }
 function stopRoomSync() {
     syncEpoch++;
     clearTimeout(syncTimer);
     syncTimer = null;
     syncController?.abort();
-    syncController = null;
+    syncController = suspendedController = null;
     if (socket) { const old = socket; socket = null; old.close(); }
     connected = false;
     heartbeatBusy = false;
     roomTransport = null;
     lastRoomMessage = lastFullSync = lastHeartbeat = 0;
+    lastHeartbeatAttempt = -Infinity;
     syncFailures = 0;
     socketRetry = 0;
+    syncRequested = false;
+    forceSnapshot = true;
+    lastSyncLatency = lastServerSyncMs = null;
+    syncNotBefore = 0;
 }
 function startRoomSync() {
     stopRoomSync();
     setConnection(false);
-    requestRoomSync();
+    requestRoomSync(true);
 }
-function requestRoomSync() {
-    if (!roomCode || leavingRoom || syncController || document.hidden) return;
+function requestRoomSync(full = false) {
+    if (!roomCode || leavingRoom || document.hidden) return;
+    if (full) forceSnapshot = true;
+    if (syncController) { syncRequested = true; return; }
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(syncRoom, 0);
+    syncTimer = setTimeout(syncRoom, Math.max(0, syncNotBefore - performance.now()));
 }
 function connect() {
-    // Local Uvicorn supports the fast socket path; cloud uses short HTTP
-    // requests so a long-lived Function/socket cannot become a stale feed.
+    // Local sockets are an accelerator. Cloud never depends on one.
     if (roomTransport !== "websocket" || socket || !roomCode || leavingRoom ||
         performance.now() < socketRetry) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -436,86 +461,121 @@ function connect() {
         if (socket === activeSocket) requestRoomSync();
     };
     activeSocket.onmessage = event => {
-        if (socket !== activeSocket || leavingRoom) return;
+        if (socket !== activeSocket || leavingRoom || document.hidden) return;
         try { applyRoomMessage(JSON.parse(event.data)); }
-        catch { requestRoomSync(); }
+        catch { requestRoomSync(true); }
     };
     activeSocket.onclose = () => {
         if (socket !== activeSocket) return;
         socket = null;
         socketRetry = performance.now() + 3000;
-        // The authenticated HTTP path decides whether a session ended.
         requestRoomSync();
     };
     activeSocket.onerror = () => { if (socket === activeSocket) activeSocket.close(); };
 }
+function nextSyncDelay(started, retryAfter = 0) {
+    if (retryAfter) { syncNotBefore = performance.now() + retryAfter; return retryAfter; }
+    if (syncRequested && !syncFailures) return 0;
+    if (syncFailures) return Math.min(3000, 600 * 2 ** Math.min(syncFailures-1, 3)) + Math.random() * 150;
+    const status = state?.room?.status;
+    const playing = status === "live" || status === "paused";
+    const base = playing ? (roomTransport === "websocket" ? 1800 : 950) : 2400;
+    // Target a start-to-start cadence rather than adding a full delay to
+    // network latency. A 350ms floor and jitter avoid bursts after slow reads.
+    return Math.max(350, base - (performance.now() - started) + Math.random() * 140);
+}
 async function syncRoom() {
     if (!roomCode || !token || leavingRoom || syncController || document.hidden) return;
     const code = roomCode, session = token, epoch = syncEpoch;
-    const controller = new AbortController();
+    const controller = new AbortController(), started = performance.now();
     syncController = controller;
+    syncRequested = false;
     const current = () => syncEpoch === epoch && roomCode === code && token === session;
-    const force = !state || !connected || performance.now() - lastFullSync > 15000;
+    const force = forceSnapshot || !state || !connected || started - lastFullSync > SYNC_REPAIR_MS;
+    forceSnapshot = false;
     const revision = force ? "" : `?revision=${encodeURIComponent(state.room.revision)}`;
+    let retryAfter = 0;
     try {
         const {response, data} = await requestJSON(`/api/rooms/${code}/sync${revision}`, {
             headers:{Authorization:`Bearer ${session}`}
-        }, 5000, controller);
-        if (!current() || leavingRoom) return;
+        }, SYNC_TIMEOUT_MS, controller);
+        if (!current() || leavingRoom || document.hidden || controller.signal.aborted) return;
+        lastSyncLatency = Math.round(performance.now() - started);
+        const timing = response.headers?.get("Server-Timing")?.match(/room-sync;dur=([\d.]+)/);
+        lastServerSyncMs = timing ? Number(timing[1]) : null;
         if (response.status === 409 && data.detail === "This session is active on another screen.") { showSessionEnded(); return; }
         if (response.status === 401 || response.status === 404) { exitRoom(); return; }
+        if (response.status === 429 || response.status === 503) {
+            const seconds = Number(response.headers?.get("Retry-After"));
+            if (seconds > 0) retryAfter = Math.min(60000, seconds * 1000);
+        }
         if (!response.ok) throw Error("Room synchronization failed");
         if (data.type !== "state" && data.type !== "timer") throw Error("Invalid room update");
         roomTransport = data.transport;
-        syncFailures = 0;
-        if (data.type === "state") lastFullSync = performance.now();
-        applyRoomMessage(data);
+        if (applyRoomMessage(data, force && (!connected || syncFailures > 0))) {
+            syncFailures = 0;
+            if (data.type === "state") lastFullSync = performance.now();
+        } else if (!connected) {
+            throw Error("No authoritative room state");
+        }
         if (current()) connect();
     } catch {
         if (!current()) return;
+        if (document.hidden || controller === suspendedController) {
+            forceSnapshot = true;
+            return;
+        }
         syncFailures++;
-        if (!lastRoomMessage || performance.now() - lastRoomMessage >= 5000) setConnection(false);
+        forceSnapshot = true;
+        if (!lastRoomMessage || performance.now() - lastRoomMessage >= SYNC_FRESH_MS) setConnection(false);
     } finally {
         if (current()) {
             syncController = null;
+            if (suspendedController === controller) suspendedController = null;
             if (!leavingRoom && !document.hidden) {
-                const live = state?.room.status === "live";
-                // Short requests are serialized: never let overlapping polls
-                // accumulate. Back off on outages, then recover automatically.
-                const base = live ? (roomTransport === "websocket" ? 1800 : 800) : 2000;
-                const delay = syncFailures ? Math.min(6000, 1000 * 2 ** Math.min(syncFailures - 1, 3)) : base;
                 clearTimeout(syncTimer);
-                syncTimer = setTimeout(syncRoom, delay);
-                if (performance.now() - lastHeartbeat >= 8000 || !lastHeartbeat) sendHeartbeat();
+                syncTimer = setTimeout(syncRoom, nextSyncDelay(started, retryAfter));
+                heartbeatIfDue();
             }
         }
     }
 }
 setInterval(() => {
     if (!roomCode || leavingRoom || document.hidden) return;
-    if (connected && performance.now() - lastRoomMessage >= 5000) {
+    // Presence must keep going even when an HTTP snapshot is delayed.
+    heartbeatIfDue();
+    if (connected && performance.now() - lastRoomMessage >= SYNC_FRESH_MS) {
         setConnection(false);
-        // A silent local socket is retired even if the browser still says OPEN.
         if (socket) { const old = socket; socket = null; old.close(); }
-        requestRoomSync();
+        requestRoomSync(true);
     }
 }, 500);
 function resumeRoomSync() {
     if (!roomCode || leavingRoom || document.hidden) return;
-    lastFullSync = -Infinity;
-    if (performance.now() - lastRoomMessage >= 5000) setConnection(false);
-    requestRoomSync();
-    sendHeartbeat();
+    if (performance.now() - lastRoomMessage >= SYNC_FRESH_MS) setConnection(false);
+    requestRoomSync(true);
+    heartbeatIfDue();
 }
 document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
         clearTimeout(syncTimer);
+        suspendedController = syncController;
         syncController?.abort();
+        forceSnapshot = true;
     } else resumeRoomSync();
 });
 window.addEventListener("online", resumeRoomSync);
 window.addEventListener("pageshow", resumeRoomSync);
-window.addEventListener("offline", () => { if (roomCode) setConnection(false); });
+window.addEventListener("offline", () => {
+    if (roomCode) { forceSnapshot = true; setConnection(false); }
+});
+// Read-only developer diagnostics: no bearer tokens, screen IDs or player data.
+window.lastRaiseSyncDiagnostics = () => ({
+    connected, transport: roomTransport, revision: state?.room?.revision ?? null,
+    latencyMs: lastSyncLatency, serverMs: lastServerSyncMs,
+    ageMs: lastRoomMessage ? Math.round(performance.now() - lastRoomMessage) : null,
+    failures: syncFailures, inFlight: Boolean(syncController)
+});
 
 
 function detectPasses() {
