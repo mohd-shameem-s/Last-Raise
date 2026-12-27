@@ -98,6 +98,6 @@ async function testJoin() {
     assert.match(html,/id="editRoomSettings"/);
     assert.match(html,/id="mobileItemName"[\s\S]*id="mobileItemThumb"/);
     assert.match(html,/id="rematchDeparture"/);
-    assert.match(css,/\[data-arena="players"\],\[data-arena="activity"\].*#mobileCurrentItem/);
+    assert.match(css, /#game:is\(\s*\[data-arena="players"\]\s*,\s*\[data-arena="activity"\]\s*\)\s+#mobileCurrentItem:not\(\.hidden\)\s*\{/);
     console.log("PASS: duplicate screen, explicit transfer/cancel, reload, join verification, stale response, mobile item context, lobby edit and blank item field.");
 })().catch(error=>{console.error(error);process.exitCode=1;});
