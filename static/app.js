@@ -1474,6 +1474,10 @@ function render() {
     }
 
     if (finished) {
+        const unsoldItems = state.items.filter(
+            i => i.status === "unsold"
+        );
+
         $("results").innerHTML =
             '<div class="purchase-table-wrap"><table class="purchase-table"><thead><tr><th>Details</th>' +
             state.players.map(
@@ -1483,15 +1487,32 @@ function render() {
             comparisonRows() +
             '</tbody></table></div><div class="mobile-comparison">' +
             mobileComparison() +
-            '</div><h3>Final unsold items</h3>' +
-            (
-                state.items
-                    .filter(i => i.status === 'unsold')
-                    .map(i => `<p>${esc(i.name)}</p>`)
-                    .join('') ||
-                '<p>None</p>'
-            );
+            '</div><h3 class="unsold-title">Final unsold items</h3>' +
+            (unsoldItems.length
+                ? `<div class="unsold-table-wrap">
+                    <table class="unsold-table" aria-label="Final unsold items">
+                        <thead>
+                            <tr>
+                                <th scope="col">Item</th>
+                                <th scope="col">Min. bid</th>
+                                <th scope="col">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${unsoldItems.map(i => `<tr>
+                                <td>
+                                    <strong>${esc(i.name)}</strong>
+                                    <small>${esc(i.category || "Other")}</small>
+                                </td>
+                                <td>${esc(money(i.min_bid))}</td>
+                                <td><span class="unsold-status">Unsold</span></td>
+                            </tr>`).join("")}
+                        </tbody>
+                    </table>
+                </div>`
+                : '<p class="muted">No unsold items.</p>');
     }
+
 }
 
 
