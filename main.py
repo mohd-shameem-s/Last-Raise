@@ -1,4 +1,4 @@
-import os, asyncio, random, secrets, string, sqlite3, hashlib, hmac
+import os, asyncio, random, secrets, string, sqlite3, hashlib, hmac, time
 from contextlib import contextmanager, asynccontextmanager
 from functools import wraps
 from datetime import datetime, timezone, timedelta
@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Header, Depends, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -36,9 +36,22 @@ async def lifespan(app):
             from cloud_db import close_postgres_pools
             close_postgres_pools()
 
-app = FastAPI(title = "Last Raise", version = "1.2.1", lifespan = lifespan, docs_url = None if os.getenv("BIDMATE_PUBLIC") == "1" else "/docs", redoc_url = None if os.getenv("BIDMATE_PUBLIC") == "1" else "/redoc", openapi_url = None if os.getenv("BIDMATE_PUBLIC") == "1" else "/openapi.json")
+app = FastAPI(title = "Last Raise", version = "1.2.2", lifespan = lifespan, docs_url = None if os.getenv("BIDMATE_PUBLIC") == "1" else "/docs", redoc_url = None if os.getenv("BIDMATE_PUBLIC") == "1" else "/redoc", openapi_url = None if os.getenv("BIDMATE_PUBLIC") == "1" else "/openapi.json")
 from security import security_middleware
 app.middleware("http")(security_middleware)
+
+if DATABASE_URL:
+    from psycopg.errors import LockNotAvailable, QueryCanceled
+    from psycopg_pool import PoolTimeout
+
+    @app.exception_handler(LockNotAvailable)
+    @app.exception_handler(QueryCanceled)
+    @app.exception_handler(PoolTimeout)
+    async def database_busy(request: Request, exc: Exception):
+        # Do not return raw database errors or retry mutations automatically.
+        return JSONResponse({"detail": "Auction service busy. Synchronize and check before retrying."},
+                            status_code=503, headers={"Retry-After": "1"})
+
 app.mount("/static", StaticFiles(directory = BASE / "static"), name = "static")
 START_DELAY_SECONDS = 5
 REACTION_EMOJIS = frozenset(("❤️", "🔥", "😂", "😎", "😭", "😮"))
@@ -59,7 +72,7 @@ def db(room=None, *, readonly=False, changed=False):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
-    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
     try:
         yield conn
         if changed:
@@ -279,98 +292,131 @@ def fresh_reactions(raw, now=None):
         return []
 
 
+def auction_remaining_ms(deadline, now, start_ms=0):
+    return max(0, int((datetime.fromisoformat(deadline) - now).total_seconds() * 1000) - start_ms)
+
+
+def deadline_expired(room, now=None):
+    deadline = room["auction_ends_at"]
+    return bool(room["status"] == "live" and deadline and
+                datetime.fromisoformat(deadline) <= (now or now_utc()))
+
+
+def settle_expired_room(code, token=None, client=""):
+    """Only expired cloud auctions need a writer lock; recheck after acquiring it."""
+    with db(code) as c:
+        if token is not None and not player_session(c, code, token, client, lock=True):
+            return False
+        room = c.execute("SELECT status,auction_ends_at FROM rooms WHERE code=?", (code,)).fetchone()
+        if room and deadline_expired(room):
+            live = c.execute("SELECT id FROM items WHERE room_code=? AND status='live'", (code,)).fetchone()
+            if live:
+                eligible = active_bids(c, live["id"])
+                close_item(c, code, live["id"], eligible[0] if eligible else None)
+                c.execute("UPDATE rooms SET revision=revision+1 WHERE code=?", (code,))
+    return True
+
+
 def snapshot(code, token=None, client=""):
     code = code.upper()
-    with db(code) as c:
-        if token is not None:
-            valid = player_session(c, code, token, client)
-            if not valid:
-                return None
-        room = rowdict(c.execute("SELECT * FROM rooms WHERE code=?", (code.upper(),)).fetchone())
+    # Consistent read transaction, no advisory room lock. Never hold a writer
+    # lock while gathering the wishlist, bids, chat and results.
+    with db(readonly=True) as c:
+        if token is not None and not player_session(c, code, token, client):
+            return None
+        room = rowdict(c.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone())
         if not room:
             return None
-        if DATABASE_URL and room["status"] == "live":
-            deadline = room.get("auction_ends_at")
-            if deadline and datetime.fromisoformat(deadline) <= now_utc():
-                live = c.execute("SELECT id FROM items WHERE room_code=? AND status='live'", (code.upper(),)).fetchone()
-                if live:
-                    eligible = active_bids(c, live["id"])
-                    close_item(c, code.upper(), live["id"], eligible[0] if eligible else None)
-                    c.execute("UPDATE rooms SET revision=revision+1 WHERE code=?", (code,))
-                    room = rowdict(c.execute("SELECT * FROM rooms WHERE code=?", (code.upper(),)).fetchone())
-        players = [dict(x) for x in c.execute("SELECT id,name,avatar,balance,ready,readiness_request,organization,team_color,team_logo,last_seen,left_room,rematch_response FROM players WHERE room_code=? ORDER BY joined_at", (code.upper(),))]
-        for p in players:
-            p["presence"] = presence(p)
-            p.pop("last_seen", None)
-            p.pop("left_room", None)
-        items = [dict(x) for x in c.execute("SELECT * FROM items WHERE room_code=? ORDER BY position", (code.upper(),))]
-        pmap = {p["id"]: p for p in players}
-        # Three batched queries instead of three queries per wishlist item.
-        recent = {}
-        for row in c.execute("""SELECT * FROM (
-                SELECT b.item_id,b.id,b.amount,b.created_at,b.player_id,p.name,p.avatar,p.organization,
-                    ROW_NUMBER() OVER (PARTITION BY b.item_id ORDER BY b.id DESC) AS rn
-                FROM bids b JOIN players p ON p.id=b.player_id
-                JOIN items i ON i.id=b.item_id WHERE i.room_code=?
-            ) AS ranked_bids WHERE rn<=12 ORDER BY item_id,id DESC""", (code,)):
-            bid = dict(row)
-            iid = bid.pop("item_id")
-            bid.pop("rn")
-            recent.setdefault(iid, []).append(bid)
-        passes = {}
-        for row in c.execute("""SELECT ip.item_id,ip.player_id,ip.created_at,p.name,p.avatar,p.organization
-            FROM item_passes ip JOIN players p ON p.id=ip.player_id
-            JOIN items i ON i.id=ip.item_id WHERE i.room_code=? ORDER BY ip.created_at""", (code,)):
-            passed = dict(row)
-            iid = passed.pop("item_id")
-            passes.setdefault(iid, []).append(passed)
-        leaders = {}
-        for row in c.execute("""SELECT * FROM (
-                SELECT b.item_id,b.player_id,b.amount,p.name,p.organization,
-                    ROW_NUMBER() OVER (PARTITION BY b.item_id ORDER BY b.amount DESC,b.id DESC) AS rn
-                FROM bids b JOIN players p ON p.id=b.player_id JOIN items i ON i.id=b.item_id
-                WHERE i.room_code=? AND NOT EXISTS (
-                    SELECT 1 FROM item_passes ip WHERE ip.item_id=b.item_id AND ip.player_id=b.player_id
-                )
-            ) AS ranked_leaders WHERE rn=1""", (code,)):
-            leaders[row["item_id"]] = dict(row)
-        for item in items:
-            iid = item["id"]
-            owner = pmap.get(item["owner_id"], {})
-            winner = pmap.get(item["winner_id"], {})
-            leader = leaders.get(iid, {})
-            item["owner_name"] = owner.get("name", "Unknown")
-            item["winner_name"] = winner.get("name")
-            item["owner_organization"] = owner.get("organization", "")
-            item["winner_organization"] = winner.get("organization", "")
-            item["winner_balance"] = item.get("winner_balance")
-            item["bids"] = recent.get(iid, [])
-            item["passes"] = passes.get(iid, [])
-            item["current_bid"] = leader.get("amount")
-            item["current_bidder_id"] = leader.get("player_id")
-            item["current_bidder_name"] = leader.get("name")
-            item["current_bidder_organization"] = leader.get("organization", "")
-        room.pop("password_hash", None)
-        now = now_utc()
-        start_ms = start_remaining_ms(room, now)
-        reactions = fresh_reactions(room.pop("reaction_events", "[]"), now)
-        deadline = room.get("auction_ends_at")
-        remaining = None
-        if room["status"] == "paused":
-            remaining = int(room["paused_seconds"] + .999)
-        if room["status"] == "live" and deadline:
-            try:
-                remaining = max(0, int((datetime.fromisoformat(deadline) - now).total_seconds() - start_ms / 1000 + 0.999))
-            except (TypeError, ValueError):
-                remaining = 0
-        sold = []
-        for item in items:
-            if item["status"] == "sold":
-                sold.append({"item_id": item["id"], "item_name": item["name"], "winner_id": item["winner_id"],
-                             "winner_name": item["winner_name"], "winner_organization": item["winner_organization"], "final_price": item["final_price"],
-                             "winner_balance": item["winner_balance"]})
-        return {"room": room, "players": players, "items": items, "auction_remaining": remaining, "start_remaining_ms": start_ms, "reactions": reactions, "purchases": sold, "chat": [dict(x) for x in c.execute("SELECT * FROM (SELECT * FROM chat WHERE room_code=? ORDER BY id DESC LIMIT 60) AS recent_chat ORDER BY id", (code.upper(),))]}
+        if not DATABASE_URL or not deadline_expired(room):
+            return read_snapshot(c, code, room)
+    if not settle_expired_room(code, token, client):
+        return None
+    # Re-read the committed state, including any concurrent bid or pause.
+    with db(readonly=True) as c:
+        if token is not None and not player_session(c, code, token, client):
+            return None
+        room = rowdict(c.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone())
+        return read_snapshot(c, code, room) if room else None
 
+
+def read_snapshot(c, code, room):
+    """Hydrate an already-authorized, consistent read transaction."""
+    players = [dict(x) for x in c.execute("SELECT id,name,avatar,balance,ready,readiness_request,organization,team_color,team_logo,last_seen,left_room,rematch_response FROM players WHERE room_code=? ORDER BY joined_at", (code.upper(),))]
+    for p in players:
+        p["presence"] = presence(p)
+        p.pop("last_seen", None)
+        p.pop("left_room", None)
+    items = [dict(x) for x in c.execute("SELECT * FROM items WHERE room_code=? ORDER BY position", (code.upper(),))]
+    pmap = {p["id"]: p for p in players}
+    # Three batched queries instead of three queries per wishlist item.
+    recent = {}
+    for row in c.execute("""SELECT * FROM (
+            SELECT b.item_id,b.id,b.amount,b.created_at,b.player_id,p.name,p.avatar,p.organization,
+                ROW_NUMBER() OVER (PARTITION BY b.item_id ORDER BY b.id DESC) AS rn
+            FROM bids b JOIN players p ON p.id=b.player_id
+            JOIN items i ON i.id=b.item_id WHERE i.room_code=?
+        ) AS ranked_bids WHERE rn<=12 ORDER BY item_id,id DESC""", (code,)):
+        bid = dict(row)
+        iid = bid.pop("item_id")
+        bid.pop("rn")
+        recent.setdefault(iid, []).append(bid)
+    passes = {}
+    for row in c.execute("""SELECT ip.item_id,ip.player_id,ip.created_at,p.name,p.avatar,p.organization
+        FROM item_passes ip JOIN players p ON p.id=ip.player_id
+        JOIN items i ON i.id=ip.item_id WHERE i.room_code=? ORDER BY ip.created_at""", (code,)):
+        passed = dict(row)
+        iid = passed.pop("item_id")
+        passes.setdefault(iid, []).append(passed)
+    leaders = {}
+    for row in c.execute("""SELECT * FROM (
+            SELECT b.item_id,b.player_id,b.amount,p.name,p.organization,
+                ROW_NUMBER() OVER (PARTITION BY b.item_id ORDER BY b.amount DESC,b.id DESC) AS rn
+            FROM bids b JOIN players p ON p.id=b.player_id JOIN items i ON i.id=b.item_id
+            WHERE i.room_code=? AND NOT EXISTS (
+                SELECT 1 FROM item_passes ip WHERE ip.item_id=b.item_id AND ip.player_id=b.player_id
+            )
+        ) AS ranked_leaders WHERE rn=1""", (code,)):
+        leaders[row["item_id"]] = dict(row)
+    for item in items:
+        iid = item["id"]
+        owner = pmap.get(item["owner_id"], {})
+        winner = pmap.get(item["winner_id"], {})
+        leader = leaders.get(iid, {})
+        item["owner_name"] = owner.get("name", "Unknown")
+        item["winner_name"] = winner.get("name")
+        item["owner_organization"] = owner.get("organization", "")
+        item["winner_organization"] = winner.get("organization", "")
+        item["winner_balance"] = item.get("winner_balance")
+        item["bids"] = recent.get(iid, [])
+        item["passes"] = passes.get(iid, [])
+        item["current_bid"] = leader.get("amount")
+        item["current_bidder_id"] = leader.get("player_id")
+        item["current_bidder_name"] = leader.get("name")
+        item["current_bidder_organization"] = leader.get("organization", "")
+    room.pop("password_hash", None)
+    chat = [dict(x) for x in c.execute("SELECT * FROM (SELECT * FROM chat WHERE room_code=? ORDER BY id DESC LIMIT 60) AS recent_chat ORDER BY id", (code,))]
+    now = now_utc()
+    start_ms = start_remaining_ms(room, now)
+    reactions = fresh_reactions(room.pop("reaction_events", "[]"), now)
+    deadline = room.get("auction_ends_at")
+    remaining = None
+    remaining_ms = None
+    if room["status"] == "paused":
+        remaining_ms = max(0, int(room["paused_seconds"] * 1000))
+        remaining = (remaining_ms + 999) // 1000
+    if room["status"] == "live" and deadline:
+        try:
+            remaining_ms = auction_remaining_ms(deadline, now, start_ms)
+            remaining = (remaining_ms + 999) // 1000
+        except (TypeError, ValueError):
+            remaining = remaining_ms = 0
+    sold = []
+    for item in items:
+        if item["status"] == "sold":
+            sold.append({"item_id": item["id"], "item_name": item["name"], "winner_id": item["winner_id"],
+                         "winner_name": item["winner_name"], "winner_organization": item["winner_organization"], "final_price": item["final_price"],
+                         "winner_balance": item["winner_balance"]})
+    return {"room": room, "players": players, "items": items, "auction_remaining": remaining, "auction_remaining_ms": remaining_ms, "start_remaining_ms": start_ms, "reactions": reactions, "purchases": sold, "chat": chat}
 
 async def broadcast(code):
     if DATABASE_URL:
@@ -538,7 +584,7 @@ def clean_name(name):
 def health():
     with db(readonly=True) as c:
         c.execute("SELECT 1").fetchone()
-    return {"status": "ok", "version": "1.2.1"}
+    return {"status": "ok", "version": "1.2.2"}
 
 
 @app.get("/")
@@ -866,7 +912,7 @@ async def websocket_endpoint(ws: WebSocket, code: str):
 
 
 def cloud_room_update(code, token, revision, client=""):
-    """Cheap authenticated version check; hydrate only when a room changes."""
+    """Authenticate, check revision and hydrate in the same read transaction."""
     with db(readonly=True) as c:
         rows = c.execute("""SELECT r.revision,r.status,r.auction_ends_at,r.starts_at,p.id,p.last_seen,p.left_room,
             CASE WHEN self.account_id='' THEN self.active_client ELSE a.active_client END AS active_client
@@ -874,19 +920,31 @@ def cloud_room_update(code, token, revision, client=""):
             LEFT JOIN accounts a ON a.id=self.account_id
             WHERE r.code=? AND self.token=? AND self.left_room=0 AND self.expires_at>datetime('now')
             AND (self.account_id='' OR a.id IS NOT NULL)""", (code, token)).fetchall()
-    info = rows[0] if rows else None
-    if not info:
+        info = rows[0] if rows else None
+        if not info:
+            return None, None
+        verify_client(info, client)
+        now = now_utc()
+        start_ms = start_remaining_ms(info, now)
+        expired = deadline_expired(info, now)
+        if not (DATABASE_URL and expired):
+            if revision != info["revision"] or expired:
+                room = rowdict(c.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone())
+                if not room:
+                    return None, None
+                data = read_snapshot(c, code, room)
+                return {"type": "state", "data": data}, data["room"]["status"]
+            deadline = info["auction_ends_at"]
+            remaining_ms = auction_remaining_ms(deadline, now, start_ms) if info["status"] == "live" and deadline else None
+            remaining = (remaining_ms + 999) // 1000 if remaining_ms is not None else None
+            return {"type": "timer", "revision": revision, "remaining": remaining, "remaining_ms": remaining_ms,
+                    "start_remaining_ms": start_ms, "presence": {p["id"]: presence(p, now) for p in rows}}, info["status"]
+    # Release the read transaction/connection before requesting a writer lock.
+    # A concurrent player may have already settled or extended the deadline.
+    if not settle_expired_room(code, token, client):
         return None, None
-    verify_client(info, client)
-    deadline = info["auction_ends_at"]
-    live = info["status"] == "live"
-    now = now_utc()
-    start_ms = start_remaining_ms(info, now)
-    remaining = max(0, int((datetime.fromisoformat(deadline) - now).total_seconds() - start_ms / 1000 + .999)) if live and deadline else None
-    if revision != info["revision"] or (live and remaining == 0):
-        data = snapshot(code, token=token, client=client)
-        return ({"type": "state", "data": data}, data["room"]["status"]) if data else (None, None)
-    return {"type": "timer", "revision": revision, "remaining": remaining, "start_remaining_ms": start_ms, "presence": {p["id"]: presence(p) for p in rows}}, info["status"]
+    data = snapshot(code, token=token, client=client)
+    return ({"type": "state", "data": data}, data["room"]["status"]) if data else (None, None)
 
 
 async def cloud_room_socket(ws, code):
@@ -936,7 +994,7 @@ def get_room_state(code: str, player_id: str = Depends(authenticate)):
 
 
 @app.get("/api/rooms/{code}/sync")
-def sync_room(code: str, revision: Optional[int] = None, authorization: str = Header(default=""), x_last_raise_client: str = Header(default="")):
+def sync_room(code: str, response: Response, revision: Optional[int] = None, authorization: str = Header(default=""), x_last_raise_client: str = Header(default="")):
     """One bounded, authenticated version check, independent of any socket.
 
     Missing revision requests a fresh snapshot. Both storage engines have
@@ -946,7 +1004,9 @@ def sync_room(code: str, revision: Optional[int] = None, authorization: str = He
     token = authorization.removeprefix("Bearer ")
     if not token:
         raise HTTPException(401, "Invalid player session.")
+    began = time.perf_counter()
     message, _ = cloud_room_update(code, token, revision, x_last_raise_client)
+    response.headers["Server-Timing"] = f"room-sync;dur={(time.perf_counter()-began)*1000:.1f}"
     if message is None:
         raise HTTPException(401, "Invalid player session.")
     message["transport"] = "http" if DATABASE_URL else "websocket"

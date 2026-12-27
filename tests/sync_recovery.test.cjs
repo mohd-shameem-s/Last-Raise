@@ -38,7 +38,7 @@ const sync=()=>vm.runInContext("syncRoom()",ctx);
     assert.equal(ctx.connected,true);
     assert.equal(ctx.state.room.revision,4);
     assert.equal(requests[0].url,"/api/rooms/ABC123/sync");
-    assert.equal(requests[0].timeout,5000);
+    assert.equal(requests[0].timeout,7000);
     assert.equal(ctx.socket,null); // cloud has no dependency on a WebSocket
     now+=900; responses.push(snapshot(5,"paused")); await sync();
     assert.equal(ctx.state.room.status,"paused");
@@ -67,6 +67,31 @@ const sync=()=>vm.runInContext("syncRoom()",ctx);
     release(snapshot(9,"finished"));
     await pending;
     assert.equal(ctx.state,null,"old-room response rejected after session change");
+    // Android hide/resume while a request is in flight: presence remains
+    // independent and an aborted response cannot overwrite the room.
+    ctx.roomCode="ABC123"; ctx.token="test-token";
+    responses.push(snapshot(10,"live")); await sync();
+    await new Promise(setImmediate);
+    let late;
+    responses.push(new Promise(resolve=>{late=resolve;}));
+    const slow = sync();
+    now += 8500;
+    callbacks.watchdog();
+    assert.ok(requests.at(-1).url.endsWith("/presence"), "heartbeat must run during slow sync");
+    assert.equal(ctx.connected,false);
+    ctx.document.hidden = true; callbacks.visibilitychange();
+    ctx.document.hidden = false; callbacks.visibilitychange();
+    late(snapshot(11,"paused"));
+    await slow;
+    assert.equal(ctx.state.room.revision,10, "discard response from suspended fetch");
+    responses.push(snapshot(12,"live")); await sync();
+    assert.equal(requests.at(-1).url,"/api/rooms/ABC123/sync");
+    assert.equal(ctx.state.room.revision,12);
+    assert.equal(ctx.connected,true);
+    assert.equal(ctx.window.lastRaiseSyncDiagnostics().revision,12);
+    const cadence = vm.runInContext("nextSyncDelay(performance.now()-700)",ctx);
+    assert.ok(cadence >= 350 && cadence <= 400, "poll cadence subtracts request latency");
+    console.log("PASS: heartbeat during slow request, mobile resume, aborted response rejection and latency-aware cadence.");
     // Restore room for terminal auth test.
     ctx.roomCode="ABC123"; ctx.token="test-token";
     responses.push({response:{status:401,ok:false},data:{}}); await sync();
@@ -74,3 +99,20 @@ const sync=()=>vm.runInContext("syncRoom()",ctx);
     assert.equal(ctx.connected,false);
     console.log("PASS: independent timed HTTP sync, pause/resume, stale response rejection, outage recovery and revoked session.");
 })().catch(e=>{console.error(e);process.exitCode=1;});
+
+// A rapid sequence of timer samples must not restart the rounded second.
+const clockCode = app.slice(app.indexOf("let clockAnchor = null;"), app.indexOf("function paintCloudTimer"));
+let clockNow = 1000;
+const clockCtx = vm.createContext({state:{room:{revision:1}}, performance:{now:()=>clockNow}});
+vm.runInContext(clockCode,clockCtx);
+clockNow = 1000;
+vm.runInContext("setCloudClock(10, 10000)",clockCtx);
+clockNow = 1600;
+vm.runInContext("setCloudClock(10, 9400)",clockCtx);
+assert.equal(vm.runInContext("clockAnchor.end",clockCtx),11000);
+clockNow = 2200;
+vm.runInContext("setCloudClock(9, 8800)",clockCtx);
+assert.equal(vm.runInContext("clockAnchor.end",clockCtx),11000);
+vm.runInContext("state.room.revision=2; setCloudClock(15,15000)",clockCtx);
+assert.equal(vm.runInContext("clockAnchor.end",clockCtx),17200);
+console.log("PASS: monotonic millisecond countdown, with reset on committed revision.");

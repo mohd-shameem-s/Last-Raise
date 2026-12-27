@@ -135,7 +135,7 @@ def pool_for(url):
             # connection count and unused local connections retire quickly.
             _pools[url] = ConnectionPool(
                 url, kwargs=kwargs, min_size=0, max_size=4,
-                timeout=15, max_idle=30, max_lifetime=300, open=True,
+                timeout=5, max_idle=60, max_lifetime=300, open=True,
             )
         return _pools[url]
 
@@ -151,8 +151,13 @@ def close_postgres_pools():
 @contextmanager
 def postgres_db(url, room=None, *, readonly=False):
     with pool_for(url).connection() as conn:
-        conn.execute("SET LOCAL lock_timeout = '10s'; SET LOCAL statement_timeout = '15s'", prepare=False)
-        if not readonly:
+        if readonly:
+            # All queries in a room snapshot must observe the same committed
+            # revision, even while another player bids on a different worker.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; "
+                         "SET LOCAL statement_timeout = '5s'", prepare=False)
+        else:
+            conn.execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '10s'", prepare=False)
             conn.execute("SELECT pg_advisory_xact_lock(%s)", (room_lock_key(room),))
         yield Connection(conn)
 
