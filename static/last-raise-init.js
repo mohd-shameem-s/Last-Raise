@@ -57,6 +57,42 @@
         });
     };
 
+    $("lobbyWishlistBtn").onclick = () => {
+        const heading = $("wishlistHeading");
+        heading.focus({preventScroll:true});
+        heading.scrollIntoView({behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block:"start"});
+    };
+    matchMedia("(max-width: 1000px)").addEventListener("change", syncReactions);
+
+    // Long touch/pen press reveals a name without activating the action.
+    // Native aria-label/title remain available to screen readers and desktop.
+    for (const button of $("game").querySelectorAll(".room-icon-action")) {
+        let timer, hideTimer, held = false, origin;
+        function hide() { button.classList.remove("show-action-label"); }
+        function cancel() { clearTimeout(timer); }
+        button.addEventListener("pointerdown", e => {
+            cancel(); clearTimeout(hideTimer); hide(); held = false;
+            if (e.pointerType === "mouse" || !lobbyMobileLayout.matches) return;
+            origin = [e.clientX,e.clientY];
+            timer = setTimeout(() => {
+                held = true;
+                button.classList.add("show-action-label");
+                hideTimer = setTimeout(hide, 2200);
+            }, 550);
+        });
+        button.addEventListener("pointermove", e => {
+            if (origin && Math.hypot(e.clientX-origin[0],e.clientY-origin[1]) > 10) cancel();
+        });
+        for (const event of ["pointerup","pointercancel","pointerleave"]) button.addEventListener(event, cancel);
+        button.addEventListener("contextmenu", e => {
+            if (held || lobbyMobileLayout.matches) e.preventDefault();
+        });
+        button.addEventListener("click", e => {
+            if (!held) return;
+            held = false; e.preventDefault(); e.stopImmediatePropagation();
+        }, true);
+    }
+
     // Replay after 15 minutes away, without replaying on ordinary refresh.
     const splash = $("introSplash");
     const idleLimit = 15 * 60 * 1000;

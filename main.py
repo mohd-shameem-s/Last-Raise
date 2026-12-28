@@ -54,6 +54,7 @@ if DATABASE_URL:
 
 app.mount("/static", StaticFiles(directory = BASE / "static"), name = "static")
 START_DELAY_SECONDS = 5
+RESULT_IDLE_LIMIT = timedelta(minutes=30)
 REACTION_EMOJIS = frozenset(("❤️", "🔥", "😂", "😎", "😭", "😮"))
 connections: dict[str, set[WebSocket]] = {}
 timers: dict[str, asyncio.Task] = {}
@@ -127,7 +128,7 @@ def init_db():
                 c.execute(f"ALTER TABLE {table} ADD COLUMN organization TEXT NOT NULL DEFAULT ''")
         if "paused_seconds" not in {r[1] for r in c.execute("PRAGMA table_info(rooms)")}:
             c.execute("ALTER TABLE rooms ADD COLUMN paused_seconds REAL DEFAULT 0")
-        for table, fields in {"rooms":{"revision":"INTEGER NOT NULL DEFAULT 0", "mode":"TEXT DEFAULT 'classic'", "shuffle":"INTEGER DEFAULT 0", "password_hash":"TEXT DEFAULT ''", "generation":"INTEGER DEFAULT 1", "rematch_open":"INTEGER NOT NULL DEFAULT 0", "starts_at":"TEXT DEFAULT ''", "rematch_requester":"TEXT DEFAULT ''", "reaction_events":"TEXT DEFAULT '[]'"}, "players":{"active_client":"TEXT NOT NULL DEFAULT ''", "last_seen":"TEXT DEFAULT ''", "left_room":"INTEGER NOT NULL DEFAULT 0", "rematch_response":"TEXT NOT NULL DEFAULT ''", "readiness_request":"TEXT DEFAULT ''", "account_id":"TEXT DEFAULT ''", "team_color":"TEXT DEFAULT '#694be4'", "team_logo":"TEXT DEFAULT ''"}, "accounts":{"active_client":"TEXT NOT NULL DEFAULT ''", "team_color":"TEXT DEFAULT '#694be4'", "team_logo":"TEXT DEFAULT ''"}}.items():
+        for table, fields in {"rooms":{"revision":"INTEGER NOT NULL DEFAULT 0", "mode":"TEXT DEFAULT 'classic'", "shuffle":"INTEGER DEFAULT 0", "password_hash":"TEXT DEFAULT ''", "generation":"INTEGER DEFAULT 1", "rematch_open":"INTEGER NOT NULL DEFAULT 0", "starts_at":"TEXT DEFAULT ''", "rematch_requester":"TEXT DEFAULT ''", "reaction_events":"TEXT DEFAULT '[]'", "finished_at":"TEXT DEFAULT ''"}, "players":{"active_client":"TEXT NOT NULL DEFAULT ''", "last_seen":"TEXT DEFAULT ''", "left_room":"INTEGER NOT NULL DEFAULT 0", "rematch_response":"TEXT NOT NULL DEFAULT ''", "readiness_request":"TEXT DEFAULT ''", "account_id":"TEXT DEFAULT ''", "team_color":"TEXT DEFAULT '#694be4'", "team_logo":"TEXT DEFAULT ''"}, "accounts":{"active_client":"TEXT NOT NULL DEFAULT ''", "team_color":"TEXT DEFAULT '#694be4'", "team_logo":"TEXT DEFAULT ''"}}.items():
             existing = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
             for key, definition in fields.items():
                 if key not in existing:
@@ -212,9 +213,9 @@ def account_session(c, authorization, client, *, lock=False, claim=False, takeov
 
 def player_session(c, code, token, client="", *, lock=False):
     if not lock:
-        row = c.execute("""SELECT p.id,p.account_id,
+        row = c.execute("""SELECT p.id,p.account_id,r.status,
             CASE WHEN p.account_id='' THEN p.active_client ELSE a.active_client END AS active_client
-            FROM players p LEFT JOIN accounts a ON a.id=p.account_id
+            FROM players p JOIN rooms r ON r.code=p.room_code LEFT JOIN accounts a ON a.id=p.account_id
             WHERE p.room_code=? AND p.token=? AND p.left_room=0 AND p.expires_at>datetime('now')
             AND (p.account_id='' OR a.id IS NOT NULL)""", (code, token)).fetchone()
         if row:
@@ -483,7 +484,7 @@ def close_item(c, code, item_id, winner = None):
         c.execute("UPDATE items SET status='live' WHERE id=?", (nxt["id"],))
         set_deadline(c, code)
     else:
-        c.execute("UPDATE rooms SET status='finished',starts_at='',reaction_events='[]',auction_ends_at=NULL WHERE code=?", (code,))
+        c.execute("UPDATE rooms SET status='finished',finished_at=?,starts_at='',reaction_events='[]',auction_ends_at=NULL WHERE code=?", (iso(now_utc()), code))
         archive_room(c, code)
     return nxt["id"] if nxt else None
 
@@ -569,7 +570,8 @@ def authenticate(code: str, authorization: str = Header(default=""), x_last_rais
     token = authorization.removeprefix("Bearer ")
     with db(readonly=True) as c:
         row = player_session(c, code.upper(), token, x_last_raise_client)
-    if not row:
+        cleanup = bool(row and row["status"] == "finished" and finished_cleanup_needed(c, code.upper()))
+    if not row or (cleanup and not cleanup_finished_session(code.upper(), token, x_last_raise_client)):
         raise HTTPException(401, "Invalid player session.")
     return RoomPrincipal(row["id"], token, x_last_raise_client)
 
@@ -914,7 +916,7 @@ async def websocket_endpoint(ws: WebSocket, code: str):
 def cloud_room_update(code, token, revision, client=""):
     """Authenticate, check revision and hydrate in the same read transaction."""
     with db(readonly=True) as c:
-        rows = c.execute("""SELECT r.revision,r.status,r.auction_ends_at,r.starts_at,p.id,p.last_seen,p.left_room,
+        rows = c.execute("""SELECT r.revision,r.status,r.auction_ends_at,r.starts_at,r.finished_at,p.id,p.last_seen,p.left_room,
             CASE WHEN self.account_id='' THEN self.active_client ELSE a.active_client END AS active_client
             FROM rooms r JOIN players self ON self.room_code=r.code JOIN players p ON p.room_code=r.code
             LEFT JOIN accounts a ON a.id=self.account_id
@@ -927,7 +929,8 @@ def cloud_room_update(code, token, revision, client=""):
         now = now_utc()
         start_ms = start_remaining_ms(info, now)
         expired = deadline_expired(info, now)
-        if not (DATABASE_URL and expired):
+        cleanup = info["status"] == "finished" and any(result_idle(p, info, now) for p in rows)
+        if not cleanup and not (DATABASE_URL and expired):
             if revision != info["revision"] or expired:
                 room = rowdict(c.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone())
                 if not room:
@@ -941,7 +944,10 @@ def cloud_room_update(code, token, revision, client=""):
                     "start_remaining_ms": start_ms, "presence": {p["id"]: presence(p, now) for p in rows}}, info["status"]
     # Release the read transaction/connection before requesting a writer lock.
     # A concurrent player may have already settled or extended the deadline.
-    if not settle_expired_room(code, token, client):
+    if cleanup:
+        if not cleanup_finished_session(code, token, client):
+            return None, None
+    elif not settle_expired_room(code, token, client):
         return None, None
     data = snapshot(code, token=token, client=client)
     return ({"type": "state", "data": data}, data["room"]["status"]) if data else (None, None)
@@ -1092,18 +1098,21 @@ def profile_create(mode: str, payload: ProfileInput, takeover: bool = False, x_l
                 verify_client(row, x_last_raise_client)
             token = secrets.token_urlsafe(32)
             c.execute("UPDATE accounts SET token=?,active_client=? WHERE id=?", (token, client_digest(x_last_raise_client), row["id"]))
-            return profile_with_room(c, row["id"])
-        if mode not in ("guest", "signup"):
-            raise HTTPException(404, "Unknown action")
-        name = clean_name(payload.name)
-        if mode == "signup" and ("@" not in email or len(payload.password) < 8):
-            raise HTTPException(400, "Enter an email and a password of at least 8 characters.")
-        if mode == "signup" and c.execute("SELECT 1 FROM accounts WHERE email=?", (email,)).fetchone():
-            raise HTTPException(409, "Email already registered.")
-        uid, token, salt = secrets.token_urlsafe(12), secrets.token_urlsafe(32), secrets.token_hex(16)
-        c.execute("INSERT INTO accounts(id,name,email,salt,password,token,avatar,guest) VALUES(?,?,?,?,?,?,?,?)", (uid, name, email if mode == "signup" else None, salt, password_hash(payload.password, salt) if mode == "signup" else None, token, payload.avatar, int(mode == "guest")))
-        c.execute("UPDATE accounts SET organization=?,active_client=? WHERE id=?", (" ".join(payload.organization.split()), client_digest(x_last_raise_client), uid))
-        return public_profile(c.execute("SELECT * FROM accounts WHERE id=?", (uid,)).fetchone())
+            result = profile_with_room(c, row["id"])
+        else:
+            if mode not in ("guest", "signup"):
+                raise HTTPException(404, "Unknown action")
+            name = clean_name(payload.name)
+            if mode == "signup" and ("@" not in email or len(payload.password) < 8):
+                raise HTTPException(400, "Enter an email and a password of at least 8 characters.")
+            if mode == "signup" and c.execute("SELECT 1 FROM accounts WHERE email=?", (email,)).fetchone():
+                raise HTTPException(409, "Email already registered.")
+            uid, token, salt = secrets.token_urlsafe(12), secrets.token_urlsafe(32), secrets.token_hex(16)
+            c.execute("INSERT INTO accounts(id,name,email,salt,password,token,avatar,guest) VALUES(?,?,?,?,?,?,?,?)", (uid, name, email if mode == "signup" else None, salt, password_hash(payload.password, salt) if mode == "signup" else None, token, payload.avatar, int(mode == "guest")))
+            c.execute("UPDATE accounts SET organization=?,active_client=? WHERE id=?", (" ".join(payload.organization.split()), client_digest(x_last_raise_client), uid))
+            return public_profile(c.execute("SELECT * FROM accounts WHERE id=?", (uid,)).fetchone())
+    return restore_profile_room(result, x_last_raise_client, fresh_login=True)
+
 
 def profile_with_room(c, uid):
     result = public_profile(c.execute("SELECT * FROM accounts WHERE id=?", (uid,)).fetchone())
@@ -1118,7 +1127,8 @@ def claim_session(takeover: bool = False, authorization: str = Header(default=""
         raise HTTPException(400, "Screen credential required.")
     with db() as c:
         row = account_session(c, authorization, x_last_raise_client, lock=True, claim=True, takeover=takeover)
-        return profile_with_room(c, row["id"])
+        result = profile_with_room(c, row["id"])
+    return restore_profile_room(result, x_last_raise_client)
 
 @app.post("/api/rooms/{code}/claim")
 def claim_room(code: str, takeover: bool = False, authorization: str = Header(default=""), x_last_raise_client: str = Header(default="")):
@@ -1139,7 +1149,12 @@ def claim_room(code: str, takeover: bool = False, authorization: str = Header(de
             if not takeover:
                 verify_client(row, x_last_raise_client)
             c.execute("UPDATE players SET active_client=? WHERE id=?", (digest, row["id"]))
-        return {"roomCode": row["room_code"], "playerId": row["id"], "token": row["token"]}
+        room = c.execute("SELECT * FROM rooms WHERE code=?", (code.upper(),)).fetchone()
+        reap_finished(c, code.upper(), room)
+        current = c.execute("SELECT 1 FROM players WHERE id=? AND left_room=0", (row["id"],)).fetchone()
+    if not current:
+        raise HTTPException(401, "Room session ended.")
+    return {"roomCode": row["room_code"], "playerId": row["id"], "token": row["token"]}
 
 @app.get("/api/profile")
 def profile_get(authorization: str = Header(default = ""), x_last_raise_client: str = Header(default="")):
@@ -1245,7 +1260,7 @@ async def room_control(code: str, action: str, target: str = "", generation: Opt
                 if bids:
                     settle_winner(c, live["id"], bids[0])
             c.execute("UPDATE items SET status='unsold',winner_id=NULL,final_price=NULL,winner_balance=NULL WHERE room_code=? AND status!='sold'", (code,))
-            c.execute("UPDATE rooms SET status='finished',starts_at='',reaction_events='[]',auction_ends_at=NULL,paused_seconds=0,rematch_open=0 WHERE code=?", (code,))
+            c.execute("UPDATE rooms SET status='finished',finished_at=?,starts_at='',reaction_events='[]',auction_ends_at=NULL,paused_seconds=0,rematch_open=0 WHERE code=?", (iso(now_utc()), code))
             archive_room(c, code)
         elif action == "pause" and room["status"] == "live":
             if start_remaining_ms(room):
@@ -1320,6 +1335,7 @@ def google_login(payload: GoogleCredential, request: Request, response: Response
             c.execute("INSERT INTO google_accounts VALUES(?,?)", (subject, uid))
         c.execute("UPDATE accounts SET active_client=? WHERE id=?", (client_digest(x_last_raise_client), uid))
         result = profile_with_room(c, uid)
+    result = restore_profile_room(result, x_last_raise_client, fresh_login=True)
     response.delete_cookie("google_nonce")
     response.headers["Cache-Control"] = "no-store"
     return result
@@ -1369,6 +1385,98 @@ def archive_room(c, code):
         summary = dict(code = code, mode = room["mode"], generation = room["generation"], currency = room["currency"], won = len(won), spent = sum(x[1] for x in won), balance = p["balance"], items = [dict(x) for x in won])
         c.execute("INSERT OR REPLACE INTO auction_archive VALUES(?,?,?,?)", (code, room["generation"], p["account_id"], json.dumps(summary)))
 
+
+def result_idle(member, room, now):
+    """Only finished auctions expire on inactivity; heartbeat time is persisted."""
+    if room["status"] != "finished" or member["left_room"]:
+        return False
+    times = []
+    for value in (member["last_seen"], room["finished_at"]):
+        try:
+            parsed = datetime.fromisoformat(value)
+            times.append(parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc))
+        except (ValueError, TypeError):
+            pass
+    return not times or now - max(times) >= RESULT_IDLE_LIMIT
+
+
+def depart_members(c, code, room, ids):
+    """Called under the room writer lock; preserve completed auction history."""
+    for pid in ids:
+        c.execute("UPDATE players SET left_room=1,ready=0,rematch_response='declined' WHERE room_code=? AND id=?", (code, pid))
+    remaining = [p for p in room_members(c, code) if not p["left_room"]]
+    if room["status"] == "lobby":
+        for pid in ids:
+            c.execute("DELETE FROM items WHERE owner_id=? AND room_code=?", (pid, code))
+            c.execute("DELETE FROM players WHERE room_code=? AND id=?", (code, pid))
+        if not remaining:
+            c.execute("DELETE FROM chat WHERE room_code=?", (code,))
+            c.execute("DELETE FROM rooms WHERE code=?", (code,))
+            return
+    if not remaining:
+        # If everyone leaves mid-auction, finish the current valid winning
+        # bid exactly as host-end does; cancel the remaining items.
+        if room["status"] in ("live", "paused"):
+            live = c.execute("SELECT id FROM items WHERE room_code=? AND status='live'", (code,)).fetchone()
+            if live:
+                bids = active_bids(c, live["id"])
+                if bids:
+                    settle_winner(c, live["id"], bids[0])
+            c.execute("UPDATE items SET status='unsold',winner_id=NULL,final_price=NULL,winner_balance=NULL WHERE room_code=? AND status!='sold'", (code,))
+            archive_room(c, code)
+        c.execute("UPDATE rooms SET status='closed',starts_at='',reaction_events='[]',auction_ends_at=NULL,paused_seconds=0,rematch_open=0,rematch_requester='' WHERE code=?", (code,))
+        return
+    if room["host_id"] in ids:
+        remaining.sort(key=lambda p: presence(p) != "online")
+        c.execute("UPDATE rooms SET host_id=?,rematch_open=0,rematch_requester='' WHERE code=?", (remaining[0]["id"], code))
+    if room["status"] == "finished" and len(remaining) < 2:
+        c.execute("UPDATE rooms SET rematch_open=0,rematch_requester='' WHERE code=?", (code,))
+
+
+def finished_cleanup_needed(c, code, *, force=False):
+    room = c.execute("SELECT status,finished_at FROM rooms WHERE code=?", (code,)).fetchone()
+    return bool(room and room["status"] == "finished" and
+                (force or any(result_idle(p, room, now_utc()) for p in room_members(c, code))))
+
+
+def reap_finished(c, code, room, force_id=None):
+    if room["status"] != "finished":
+        return False
+    now = now_utc()
+    ids = [p["id"] for p in room_members(c, code)
+           if not p["left_room"] and (p["id"] == force_id or result_idle(p, room, now))]
+    if ids:
+        depart_members(c, code, room, ids)
+        c.execute("UPDATE rooms SET revision=revision+1 WHERE code=?", (code,))
+    return bool(ids)
+
+
+def cleanup_finished_session(code, token, client, *, force=False):
+    # Release the read transaction before acquiring the room lock, and
+    # revalidate ownership under the lock before making any departure.
+    with db(code) as c:
+        member = player_session(c, code, token, client, lock=True)
+        if member is None:
+            return False
+        room = c.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone()
+        if room:
+            reap_finished(c, code, room, member["id"] if force else None)
+        return bool(player_session(c, code, token, client))
+
+
+def restore_profile_room(result, client, *, fresh_login=False):
+    """Fresh sign-in leaves completed results; ordinary reload keeps recent results."""
+    saved = result.get("room_session")
+    if not saved:
+        return result
+    code, token = saved["roomCode"], saved["token"]
+    with db(readonly=True) as c:
+        needed = finished_cleanup_needed(c, code, force=fresh_login)
+    if needed and not cleanup_finished_session(code, token, client, force=fresh_login):
+        result.pop("room_session", None)
+    return result
+
+
 @app.get("/api/dashboard")
 def dashboard(authorization: str = Header(default = ""), x_last_raise_client: str = Header(default="")):
     with db() as c:
@@ -1381,7 +1489,13 @@ async def heartbeat(code: str, player_id: str = Depends(authenticate)):
     code = code.upper()
     with db(code) as c:
         require_member(c, code, player_id)
-        c.execute("UPDATE players SET last_seen=? WHERE id=?", (iso(now_utc()), player_id))
+        room = c.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone()
+        reaped = reap_finished(c, code, room)
+        still_member = not reaped or c.execute("SELECT 1 FROM players WHERE id=? AND left_room=0", (player_id,)).fetchone()
+        if still_member:
+            c.execute("UPDATE players SET last_seen=? WHERE id=?", (iso(now_utc()), player_id))
+    if not still_member:
+        raise HTTPException(401, "Room session ended.")
     return {"ok": True}
 
 
@@ -1392,20 +1506,7 @@ async def leave_room(code: str, player_id: str = Depends(authenticate)):
     with db(code, changed=True) as c:
         require_member(c, code, player_id)
         r = c.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone()
-        c.execute("UPDATE players SET left_room=1,ready=0,rematch_response='declined' WHERE id=?", (player_id,))
-        if r["host_id"] == player_id:
-            candidates = [p for p in room_members(c, code) if not p["left_room"]]
-            candidates.sort(key=lambda p: presence(p) != "online")
-            if candidates:
-                c.execute("UPDATE rooms SET host_id=?,rematch_open=0 WHERE code=?", (candidates[0]["id"], code))
-        if r["status"] == "finished" and sum(not p["left_room"] for p in room_members(c, code)) < 2:
-            c.execute("UPDATE rooms SET rematch_open=0,rematch_requester='' WHERE code=?", (code,))
-        if r["status"] == "lobby":
-            c.execute("DELETE FROM items WHERE owner_id=? AND room_code=?", (player_id, code))
-            c.execute("DELETE FROM players WHERE id=?", (player_id,))
-            if not room_members(c, code):
-                c.execute("DELETE FROM chat WHERE room_code=?", (code,))
-                c.execute("DELETE FROM rooms WHERE code=?", (code,))
+        depart_members(c, code, r, [player_id])
     await broadcast(code)
     return {"ok": True}
 
@@ -1468,7 +1569,7 @@ async def rematch(code: str, generation: int, player_id: str = Depends(authentic
                 c.execute("DELETE FROM items WHERE room_code=? AND owner_id=?", (code, p["id"]))
                 c.execute("DELETE FROM players WHERE id=?", (p["id"],))
         c.execute("UPDATE players SET balance=?,ready=0,readiness_request='',rematch_response='' WHERE room_code=?", (r["starting_coins"], code))
-        c.execute("UPDATE rooms SET status='lobby',rematch_open=0,rematch_requester='',starts_at='',reaction_events='[]',round=1,generation=generation+1,created_at=?,auction_ends_at=NULL WHERE code=?", (iso(now_utc()), code))
+        c.execute("UPDATE rooms SET status='lobby',finished_at='',rematch_open=0,rematch_requester='',starts_at='',reaction_events='[]',round=1,generation=generation+1,created_at=?,auction_ends_at=NULL WHERE code=?", (iso(now_utc()), code))
     await broadcast(code)
     return {"state":snapshot(code)}
 

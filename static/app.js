@@ -1040,6 +1040,59 @@ function lobbyReadiness(room, players) {
     };
 }
 
+// A readiness transition is announced once, not on every poll.
+let hostReadyNoticeKey = "", hostReadyNoticeShown = false;
+function otherPlayersReady() {
+    if (!connected || leavingRoom || state?.room?.status !== "lobby" ||
+        state.room.host_id !== playerId) return false;
+    const host = state.players.find(p => p.id === playerId);
+    const others = state.players.filter(p => p.id !== playerId && isAvailable(p));
+    return !!host && isAvailable(host) && !host.ready && others.length > 0 && others.every(p => p.ready);
+}
+function checkHostReadyNotice() {
+    const key = state ? roomCode + ":" + state.room.generation + ":" + playerId : "";
+    if (key !== hostReadyNoticeKey) {
+        hostReadyNoticeKey = key;
+        hostReadyNoticeShown = false;
+    }
+    if (!otherPlayersReady()) {
+        // A temporary disconnect should not repeat the alert on reconnection.
+        if (connected || !state || state.room.status !== "lobby") hostReadyNoticeShown = false;
+        return;
+    }
+    if (hostReadyNoticeShown || document.hidden || document.querySelector("dialog[open]")) return;
+    hostReadyNoticeShown = true;
+    confirmApp("All available players are ready. Mark yourself ready when you have finished your wishlist.",
+        "Everyone is ready!", "Mark me ready").then(confirmed => {
+        if (confirmed && key === hostReadyNoticeKey && otherPlayersReady()) setLobbyReady(true);
+    });
+}
+document.addEventListener("close", checkHostReadyNotice, true);
+document.addEventListener("visibilitychange", checkHostReadyNotice);
+
+const lobbyMobileLayout = matchMedia("(max-width: 760px)");
+function layoutLobbyActions() {
+    const bar = $("mobileLobbyActions"), ready = $("myReadyPanel"), start = $("startBtn");
+    const mobile = lobbyMobileLayout.matches && state?.room?.status === "lobby";
+    bar.classList.toggle("hidden", !mobile);
+    $("lobbyWishlistBtn").classList.toggle("hidden", !mobile);
+    if (mobile) {
+        if (ready.parentElement !== bar) bar.append(ready);
+        if (start.parentElement !== bar) bar.append(start);
+        const host = state.room.host_id === playerId;
+        start.classList.toggle("hidden", !host);
+        const status = $("mobileLobbyStatus");
+        const readiness = lobbyReadiness(state.room, state.players);
+        const label = readiness.ready + "/" + readiness.total + " players ready";
+        if (status.textContent !== label) status.textContent = label;
+    } else {
+        if (ready.parentElement !== $("lobbyPanel")) $("wishlistHeading").before(ready);
+        if (start.parentElement !== $("roomActions")) $("hostHint").before(start);
+        start.classList.toggle("hidden", state?.room?.status !== "lobby");
+    }
+}
+lobbyMobileLayout.addEventListener("change", layoutLobbyActions);
+
 function lobbyPlayerCard(p, room) {
     const host = p.id === room.host_id;
     const status = p.ready ? ["ready", "Ready"]
@@ -1271,7 +1324,7 @@ function render() {
     );
 
     $("startBtn").disabled =
-        !lobby || r.host_id !== playerId ||
+        !connected || !lobby || r.host_id !== playerId ||
         readiness.total < 2 ||
         state.items.length === 0 ||
         readiness.ready !== readiness.total || !isAvailable(me);
@@ -1290,6 +1343,10 @@ function render() {
                         : "You're the host. Start when everyone is ready."
         )
         : "Waiting for the host to start the auction.";
+
+    layoutLobbyActions();
+    $("readyBtn").disabled = !connected;
+    checkHostReadyNotice();
 
     $("itemCount").textContent = `${state.items.length} items`;
 
@@ -1608,21 +1665,19 @@ function comparisonRows() {
 }
 
 
-$("readyBtn").onclick = async () => {
+async function setLobbyReady(value) {
+    if (!connected || leavingRoom || state?.room?.status !== "lobby") return;
     try {
-        const me = state.players.find(p => p.id === playerId);
-
-        await api(
-            `/api/rooms/${roomCode}/ready?value=${!me.ready}`,
-            {
-                method: 'POST'
-            }
-        );
-
+        await api(`/api/rooms/${roomCode}/ready?value=${value}`, {method:"POST"});
     } catch (e) {
         toast(e.message);
     }
+}
+$("readyBtn").onclick = () => {
+    const me = state?.players.find(p => p.id === playerId);
+    if (me) setLobbyReady(!me.ready);
 };
+
 
 
 async function leaveCurrentRoom(message = "Leave this auction? Your existing bids and wins will be preserved.", ask = true) {

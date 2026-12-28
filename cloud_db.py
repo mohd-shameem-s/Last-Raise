@@ -193,3 +193,10 @@ def init_postgres(url):
                 CREATE INDEX IF NOT EXISTS players_account_idx ON players(account_id);
                 INSERT INTO bidmate_schema(version) VALUES(5);
             """, prepare=False)
+
+
+        if not db.conn.execute("SELECT 1 FROM bidmate_schema WHERE version=6").fetchone():
+            db.conn.execute("""
+                ALTER TABLE rooms ADD COLUMN IF NOT EXISTS finished_at TEXT DEFAULT '';
+                INSERT INTO bidmate_schema(version) VALUES(6);
+            """, prepare=False)

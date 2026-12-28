@@ -41,7 +41,7 @@
     <link rel="stylesheet" href="/static/ui.css?v=8">
     <link rel="stylesheet" href="/static/arena.css?v=120">
     <link rel="stylesheet" href="/static/navigation.css?v=120">
-    <link rel="stylesheet" href="/static/last-raise.css?v=1222">
+    <link rel="stylesheet" href="/static/last-raise.css?v=122-feedback1">
     <link rel="manifest" href="/static/manifest.json?v=120">
     <link rel="apple-touch-icon" href="/static/bidmate-apple-180.png">
 
@@ -536,6 +536,10 @@
                         <svg class="room-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4M8.6 13.5l6.8 4"/></svg>
                         <span class="room-action-label">Share invite link</span>
                     </button>
+                    <button type="button" class="btn ghost room-icon-action hidden" id="lobbyWishlistBtn" aria-label="Room wishlist" aria-controls="wishlist" title="Room wishlist">
+                        <svg class="room-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2h6v2M9 9h6M9 13h6M9 17h4"/></svg>
+                        <span class="room-action-label">Room wishlist</span>
+                    </button>
                     <button type="button" class="btn ghost room-icon-action hidden" id="lobbyPlayersBtn" aria-label="Players and controls" aria-controls="roomSidebar" title="Players &amp; controls">
                         <svg class="room-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="7" r="3"/><path d="M2 20v-2a6 6 0 0 1 12 0v2M16 4a3 3 0 0 1 0 6M17 14a5 5 0 0 1 5 5v1"/></svg>
                         <span class="room-action-label">Players &amp; controls</span>
@@ -548,6 +552,10 @@
 
             </div>
 
+
+            <div id="mobileLobbyActions" class="hidden" aria-label="Lobby actions">
+                <p id="mobileLobbyStatus" role="status"></p>
+            </div>
 
             <div id="otherInviteNotice" class="invite-notice hidden">
                 <p id="otherInviteText"></p>
@@ -742,7 +750,7 @@
                             <button id="readyBtn" class="btn dark">I am ready</button>
                         </div>
 
-                        <div class="section-head list-heading">
+                        <div class="section-head list-heading" id="wishlistHeading" tabindex="-1">
                             <h3>Room wishlist</h3>
                             <span id="itemCount" class="count">0 items</span>
                         </div>
@@ -996,16 +1004,16 @@
 
     <footer>
         <div>© 2027 Last Raise | v1.2.2</div>
-        <div>Virtual bids · Real excitement· No real money.</div>
+        <div>Virtual bids · Real excitement · No real money.</div>
     </footer>
 
-    <script src="/static/last-raise.js?v=1211"></script>
+    <script src="/static/last-raise.js?v=122-feedback1"></script>
     <script src="/static/navigation.js?v=120"></script>
-    <script src="/static/app.js?v=1221"></script>
+    <script src="/static/app.js?v=122-feedback1"></script>
     <script src="/static/v5.js?v=1212"></script>
     <script src="/static/audio.js?v=120"></script>
     <script src="/static/password.js?v=60"></script>
-    <script src="/static/last-raise-init.js?v=1212"></script>
+    <script src="/static/last-raise-init.js?v=122-feedback1"></script>
 
 </body>
 
