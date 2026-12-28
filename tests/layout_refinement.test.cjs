@@ -11,16 +11,16 @@ const init = fs.readFileSync(path.join(root, "last-raise-init.js"), "utf8");
 const app = fs.readFileSync(path.join(root, "app.js"), "utf8");
 
 const buttons = [...html.matchAll(/<button[^>]*class="[^"]*room-icon-action[^"]*"[^>]*id="([^"]+)"[^>]*aria-label="[^"]+"[^>]*>[\s\S]*?<\/button>/g)];
-assert.deepEqual(buttons.map(m => m[1]), ["copyCode", "shareInvite", "lobbyPlayersBtn", "leaveRoomBtn"]);
+assert.deepEqual(buttons.map(m => m[1]), ["copyCode", "shareInvite", "lobbyWishlistBtn", "lobbyPlayersBtn", "leaveRoomBtn"]);
 for (const [button] of buttons) {
     assert.match(button, /<svg class="room-action-icon"/);
     assert.match(button, /<span class="room-action-label"/);
 }
 assert.doesNotMatch(html, /class="lobby-quick-links"/);
-assert.match(css, /#game\.lobby-active \.game-top \.invite-actions\s*\{[^}]*grid-template-columns:\s*repeat\(4,/);
+assert.match(css, /#game\.lobby-active \.game-top \.invite-actions\s*\{[^}]*grid-template-columns:\s*repeat\(5,/);
 assert.match(css, /#game\.lobby-active \.game-top \.room-action-label\s*\{\s*display:\s*none/);
 assert.match(html, /class="room-settings-grid"[\s\S]*?id="coins"[\s\S]*?id="increment"[\s\S]*?id="currency"[\s\S]*?id="duration"/);
-console.log("PASS: four accessible lobby icons, mobile layout rules, desktop labels, combined room settings.");
+console.log("PASS: five accessible lobby icons, mobile layout rules, desktop labels, combined room settings.");
 
 const intro = init.slice(init.indexOf("    // Replay after"), init.lastIndexOf("})();"));
 const storage = new Map();
@@ -109,3 +109,61 @@ assert.match(css, /intro-playing \.intro-brand[^}]*4s/);
 assert.match(html, /id="appDialog"/);
 assert.doesNotMatch(app, /\b(?:confirm|alert|prompt)\s*\(/);
 console.log("PASS: prepaint splash, four-second animation, three results actions, themed dialog.");
+
+// Simulate the readiness transition and mobile/desktop action relocation.
+const lobbySection = app.slice(app.indexOf("// All members, including the host"), app.indexOf("function lobbyPlayerCard"));
+const elements = new Map();
+function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+        parentElement:null, textContent:"",
+        classList:{values:new Set(),toggle(k,v){v?this.values.add(k):this.values.delete(k);}},
+        append(child){child.parentElement=this},
+        before(child){child.parentElement=this.parentElement}
+    });
+    return elements.get(id);
+}
+element("wishlistHeading").parentElement = element("lobbyPanel");
+element("hostHint").parentElement = element("roomActions");
+const mobileMedia = {matches:true,addEventListener(){}};
+let notices = 0, readyCalls = 0, confirmNext;
+const lobbyContext = vm.createContext({
+    $:element, roomCode:"ABC123",playerId:"host", connected:true, leavingRoom:false,
+    state:{room:{status:"lobby",host_id:"host",generation:1},players:[
+        {id:"host",ready:0,presence:"online"},{id:"guest",ready:1,presence:"online"}]},
+    matchMedia:()=>mobileMedia, document:{hidden:false,querySelector:()=>null,addEventListener(){}},
+    confirmApp:()=>{notices++;return new Promise(resolve=>{confirmNext=resolve;});},
+    setLobbyReady:value=>{assert.equal(value,true);readyCalls++;}
+});
+vm.runInContext(lobbySection,lobbyContext);
+(async () => {
+    vm.runInContext("layoutLobbyActions(); checkHostReadyNotice(); checkHostReadyNotice()",lobbyContext);
+    assert.equal(notices,1);
+    assert.equal(element("myReadyPanel").parentElement,element("mobileLobbyActions"));
+    assert.equal(element("startBtn").parentElement,element("mobileLobbyActions"));
+    assert.equal(element("mobileLobbyStatus").textContent,"1/2 players ready");
+    confirmNext(true); await Promise.resolve(); await Promise.resolve();
+    assert.equal(readyCalls,1);
+    lobbyContext.connected=false;
+    vm.runInContext("checkHostReadyNotice()",lobbyContext);
+    lobbyContext.connected=true;
+    vm.runInContext("checkHostReadyNotice()",lobbyContext);
+    assert.equal(notices,1);
+    lobbyContext.state.players[1].ready=0;
+    vm.runInContext("checkHostReadyNotice()",lobbyContext);
+    lobbyContext.state.players[1].ready=1;
+    vm.runInContext("checkHostReadyNotice()",lobbyContext);
+    assert.equal(notices,2);
+    lobbyContext.state.room.status="live";
+    confirmNext(true); await Promise.resolve(); await Promise.resolve();
+    assert.equal(readyCalls,1,"stale confirmation must not act on a new auction");
+    mobileMedia.matches=false;
+    vm.runInContext("layoutLobbyActions()",lobbyContext);
+    assert.equal(element("myReadyPanel").parentElement,element("lobbyPanel"));
+    assert.equal(element("startBtn").parentElement,element("roomActions"));
+    const reactions = fs.readFileSync(path.join(root,"last-raise.js"),"utf8");
+    assert.match(reactions,/querySelector\("\.wallet-strip"\)/);
+    assert.match(css,/#auctionPanel #reactionBar:not\(\.hidden\)/);
+    assert.equal((html.match(/id="reactionBar"/g)||[]).length,1);
+    assert.match(css,/#mobileLobbyActions:not\(\.hidden\)[^{]*\{[^}]*position:\s*sticky/);
+    console.log("PASS: host readiness alert deduplication, stale dialog protection, mobile action relocation, single reaction toolbar.");
+})().catch(error=>{console.error(error);process.exitCode=1;});

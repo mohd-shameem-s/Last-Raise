@@ -90,7 +90,12 @@ function syncReactions() {
     const enabled = ["live","paused"].includes(state.room.status) && !startingAuction();
     const bar = $("reactionBar");
     bar.classList.toggle("hidden", !enabled);
-    if (enabled && bar.nextElementSibling !== $("chatPanel")) $("chatPanel").before(bar);
+    if (enabled) {
+        // Move the single toolbar, including its existing event listener.
+        const target = matchMedia("(max-width: 1000px)").matches
+            ? $("auctionPanel").querySelector(".wallet-strip") : $("chatPanel");
+        if (bar.nextElementSibling !== target) target.before(bar);
+    }
     for (const button of bar.querySelectorAll("button")) button.disabled = !connected || reactionBusy;
     if (enabled) for (const event of state.reactions || []) showReaction(event);
     else $("reactionLayer").replaceChildren();

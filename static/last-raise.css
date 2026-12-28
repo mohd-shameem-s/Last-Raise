@@ -912,10 +912,10 @@ body:has(#home:not(.hidden)) #profileBar:not(.hidden) {
     gap: 9px;
     margin-bottom: 10px;
   }
-  /* Exactly four evenly sized touch targets, no redundant Wishlist shortcut. */
+  /* Five evenly sized touch targets, including the wishlist shortcut. */
   #game.lobby-active .game-top .invite-actions {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 7px;
     width: 100%;
   }
@@ -1277,4 +1277,103 @@ body:has(#home:not(.hidden)) #profileBar:not(.hidden) {
     padding: 4px 5px;
     font-size: 10px;
   }
+}
+
+
+/* Mobile lobby: keep the original Ready and Start buttons within reach. */
+#mobileLobbyActions, #game #lobbyWishlistBtn { display: none; }
+@media (max-width: 760px) {
+  #game.lobby-active #lobbyWishlistBtn:not(.hidden) { display: inline-flex; }
+  #game.lobby-active #mobileLobbyActions:not(.hidden) {
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    display: grid;
+    gap: 5px;
+    margin: 0 0 10px;
+    padding: 8px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 4px 12px #0002;
+  }
+  #mobileLobbyStatus {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  #mobileLobbyActions #myReadyPanel {
+    margin: 0;
+    padding: 5px;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 7px;
+    align-items: center;
+  }
+  #mobileLobbyActions #myReadyPanel > div { flex: 1; min-width: 0; }
+  #mobileLobbyActions #myReadyHint { font-size: 11px; line-height: 1.25; }
+  #mobileLobbyActions #readyBtn {
+    min-height: 44px;
+    max-width: 52%;
+    padding: 7px 10px;
+    white-space: normal;
+  }
+  #mobileLobbyActions #startBtn:not(.hidden) {
+    min-height: 44px;
+    margin: 0;
+    width: 100%;
+  }
+  #mobileLobbyActions #startBtn:disabled { opacity: .55; }
+  #game.lobby-active #wishlistHeading, #game.lobby-active #roomSidebar {
+    scroll-margin-top: 180px;
+  }
+  #game.lobby-active .room-icon-action { position: relative; touch-action: manipulation; }
+  #game.lobby-active .room-icon-action:is(.show-action-label, :focus-visible)::after {
+    content: attr(aria-label);
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: 130px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: #242039;
+    color: #fff;
+    font-size: 11px;
+    line-height: 1.25;
+    white-space: normal;
+    pointer-events: none;
+    z-index: 20;
+  }
+  #game.lobby-active #copyCode:is(.show-action-label, :focus-visible)::after {
+    left: 0; transform: none;
+  }
+  #game.lobby-active #leaveRoomBtn:is(.show-action-label, :focus-visible)::after {
+    left: auto; right: 0; transform: none;
+  }
+  #lobbyPanel .item-form { gap: 8px; }
+  #lobbyPanel .item-form label { margin-top: 4px; }
+  #lobbyPanel .lobby-description { font-size: 12px; }
+}
+
+/* Keep all six reaction buttons on the Live panel without hiding bids. */
+@media (max-width: 1000px) {
+  .auction-active #auctionPanel #reactionBar:not(.hidden) {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 2px;
+    flex-shrink: 0;
+    margin: 0;
+    padding: 2px;
+  }
+  .auction-active #auctionPanel #reactionBar > span { display: none; }
+  .auction-active #auctionPanel #reactionBar button {
+    min-width: 0;
+    min-height: 36px;
+    font-size: 19px;
+    padding: 0;
+  }
+  .auction-active #game:is([data-arena="players"], [data-arena="activity"]) #reactionBar { display: none !important; }
 }
